@@ -1,7 +1,9 @@
 import socket
 import argparse
+import json
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FuturesTimeoutError
 
 
@@ -55,6 +57,54 @@ SERVICE_NAMES = {
 COMMON_PORTS = sorted(SERVICE_NAMES.keys())
 
 
+# Human-readable output goes to stderr when --json is on, so stdout carries
+# only the JSON array.
+_OUTPUT_STREAM = sys.stdout
+
+
+def emit(message=""):
+    """Print one human-readable line on the current output stream."""
+    print(message, file=_OUTPUT_STREAM)
+
+
+def emit_progress(text):
+    """Write a progress fragment without a trailing newline."""
+    _OUTPUT_STREAM.write(text)
+    _OUTPUT_STREAM.flush()
+
+
+def ask(prompt_text):
+    """Prompt for input on the human-readable stream."""
+    if _OUTPUT_STREAM is sys.stdout:
+        return input(prompt_text)
+    _OUTPUT_STREAM.write(prompt_text)
+    _OUTPUT_STREAM.flush()
+    return input()
+
+
+def set_json_output(enabled):
+    """Route human-readable output to stderr so stdout stays machine-readable."""
+    global _OUTPUT_STREAM
+    _OUTPUT_STREAM = sys.stderr if enabled else sys.stdout
+
+
+def remaining_timeout(timeout, deadline):
+    """Socket timeout for one attempt, or None when the scan budget is spent.
+
+    deadline is an absolute time.monotonic() value for the whole scan, so a
+    large sweep stops when the budget runs out instead of allowing each port
+    its own full timeout.
+    """
+    if deadline is None:
+        return timeout
+
+    left = deadline - time.monotonic()
+    if left <= 0:
+        return None
+
+    return min(timeout, left)
+
+
 def get_service_name(port):
     """
     Determine the service associated with a port.
@@ -80,16 +130,20 @@ def get_service_name(port):
     return "Unknown"
 
 
-def grab_banner(host, port, timeout=1):
+def grab_banner(host, port, timeout=1, deadline=None):
     """
     Try to grab a service banner from an open TCP port.
 
     Connects, optionally sends a probe, and reads up to 1024 bytes.
     Returns a sanitized banner string or None.
     """
+    effective = remaining_timeout(timeout, deadline)
+    if effective is None:
+        return None
+
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.settimeout(timeout)
+            sock.settimeout(effective)
             sock.connect((host, port))
             # Send a minimal probe for text-based services (HTTP, SMTP, etc.).
             # Many services send a banner immediately without a probe, so we
@@ -121,10 +175,16 @@ def grab_banner(host, port, timeout=1):
         return None
 
 
-def scan_port(host, port, timeout=1):
+def scan_port(host, port, timeout=1, deadline=None):
     """
     Scan one TCP port.
+
+    Returns (port, is_open). Nothing is printed here: the caller prints, so the
+    result can be collected, piped or tested.
     """
+    effective = remaining_timeout(timeout, deadline)
+    if effective is None:
+        return port, False
 
     try:
         with socket.socket(
@@ -132,7 +192,7 @@ def scan_port(host, port, timeout=1):
             socket.SOCK_STREAM
         ) as sock:
 
-            sock.settimeout(timeout)
+            sock.settimeout(effective)
 
             result = sock.connect_ex((host, port))
 
@@ -152,7 +212,7 @@ def scan_port(host, port, timeout=1):
         return port, False
 
 
-def scan_udp_port(host, port, timeout=1):
+def scan_udp_port(host, port, timeout=1, deadline=None):
     """
     Scan one UDP port.
 
@@ -164,9 +224,13 @@ def scan_udp_port(host, port, timeout=1):
 
     Note: UDP scans inherently have higher false-positive rate than TCP.
     """
+    effective = remaining_timeout(timeout, deadline)
+    if effective is None:
+        return port, False
+
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            sock.settimeout(timeout)
+            sock.settimeout(effective)
             try:
                 # Some systems require at least 1 byte; empty is fine for most.
                 sock.sendto(b"\x00", (host, port))
@@ -198,20 +262,20 @@ def scan_udp_port(host, port, timeout=1):
         return port, False
 
 
-def scan_ports(host, ports, max_workers=100, timeout=1, show_progress=True, enable_banner=False, protocol="tcp"):
+def scan_ports(host, ports, max_workers=100, timeout=1, show_progress=True, enable_banner=False, protocol="tcp", deadline=None):
     """
     Scan multiple ports concurrently.
 
-    Improvements:
-    - #2 Progress indicator (throttled, thread-safe)
-    - #7 Sorted output (collect then sort before printing)
-    - #8 Grace timeout fallback (future.result with timeout)
-    - #11 Thread-safety via lock + derived COMMON_PORTS handled at module level
+    deadline is an absolute time.monotonic() value for the whole scan. Once it
+    passes no more ports are submitted and each worker shortens its own socket
+    timeout to what is left, so a /24 sweep stops on time instead of running a
+    full timeout per port past the limit.
+
+    Returns (sorted_open_ports, [(port, service, banner), ...]).
     """
     ports = list(ports)
-    total = len(ports)
-    if total == 0:
-        print("No ports to scan.")
+    if not ports:
+        emit("No ports to scan.")
         return []
 
     # Choose scan function based on protocol
@@ -227,24 +291,33 @@ def scan_ports(host, ports, max_workers=100, timeout=1, show_progress=True, enab
     lock = threading.Lock()
     completed = 0
 
-    print(f"\nScanning {proto_label}...")
-    print("-" * 50)
+    emit(f"\nScanning {proto_label}...")
+    emit("-" * 50)
 
-    # Progress throttling: update every ~1% or every 100 ports, whichever is larger
-    progress_step = max(1, total // 100)
-    if total > 1000:
-        progress_step = max(progress_step, 100)
+    futures = {}
+    skipped = 0
+    executor = ThreadPoolExecutor(max_workers=max_workers)
 
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = {
-            executor.submit(scan_func, host, port, timeout): port
-            for port in ports
-        }
+    try:
+        for port in ports:
+            if deadline is not None and time.monotonic() >= deadline:
+                skipped += 1
+                continue
+            futures[executor.submit(scan_func, host, port, timeout, deadline)] = port
+
+        total = len(futures)
+
+        budget_hit = skipped > 0
+
+        # Progress throttling: update every ~1% or every 100 ports, whichever is larger
+        progress_step = max(1, total // 100) if total else 1
+        if total > 1000:
+            progress_step = max(progress_step, 100)
 
         for future in as_completed(futures):
             port = futures[future]
             try:
-                # #8 Grace timeout: hard cap at timeout + 2s per-port beyond socket timeout
+                # Grace timeout: hard cap at timeout + 2s per-port beyond socket timeout
                 grace = timeout + 2
                 result_port, is_open = future.result(timeout=grace)
             except FuturesTimeoutError:
@@ -260,7 +333,7 @@ def scan_ports(host, ports, max_workers=100, timeout=1, show_progress=True, enab
 
             banner = None
             if is_open and enable_banner and protocol == "tcp":
-                banner = grab_banner(host, port, timeout=timeout)
+                banner = grab_banner(host, port, timeout=timeout, deadline=deadline)
 
             if is_open:
                 service = get_service_name(result_port)
@@ -269,32 +342,52 @@ def scan_ports(host, ports, max_workers=100, timeout=1, show_progress=True, enab
 
             completed += 1
 
-            # #2 Progress indicator
-            if show_progress:
+            # Progress indicator
+            if show_progress and total:
                 if completed % progress_step == 0 or completed == total:
                     pct = (completed * 100) // total
-                    # Use \r to overwrite line; lock not needed for print but keep atomic
                     # For UDP we count open|filtered as open, so found count is less meaningful
                     with lock:
                         found = len(open_results)
-                    sys.stdout.write(f"\rProgress: {completed}/{total} ({pct}%) - Found {found} open")
-                    sys.stdout.flush()
+                    emit_progress(f"\rProgress: {completed}/{total} ({pct}%) - Found {found} open")
                     if completed == total:
-                        sys.stdout.write("\n")
-                        sys.stdout.flush()
+                        emit_progress("\n")
+    except KeyboardInterrupt:
+        # Drop the queued ports and do not wait for in-flight connects.
+        for pending in futures:
+            pending.cancel()
+        try:
+            executor.shutdown(wait=False, cancel_futures=True)
+        except TypeError:
+            # cancel_futures is Python 3.9+; the cancel() loop above covers 3.8
+            executor.shutdown(wait=False)
+        emit("\nInterrupted - unfinished ports were dropped.")
+        raise
+    else:
+        executor.shutdown(wait=True)
+
+    # Ports that ran out of budget return immediately as closed, so say so.
+    if deadline is not None and time.monotonic() >= deadline:
+        budget_hit = True
+
+    if budget_hit:
+        emit(
+            f"[WARN] Scan budget reached: {skipped} port(s) never started, "
+            "and ports with no time left were reported as closed."
+        )
 
     # Ensure newline if progress was disabled mid-way or not completed
-    if show_progress and completed != total:
-        print()
+    if show_progress and total and completed != total:
+        emit()
 
-    # #7 Sorted output: now print in port order after all scans complete
+    # Sorted output: print in port order after all scans complete
     open_results.sort(key=lambda x: x[0])
 
     for port, service, banner in open_results:
         if banner:
-            print(f"[OPEN] Port {port}: {service} - \"{banner}\"")
+            emit(f"[OPEN] Port {port}: {service} - \"{banner}\"")
         else:
-            print(f"[OPEN] Port {port}: {service}")
+            emit(f"[OPEN] Port {port}: {service}")
 
     # Return sorted port numbers for compatibility; banners are handled separately
     return [port for port, _, _ in open_results], open_results
@@ -372,6 +465,13 @@ def main():
     )
 
     parser.add_argument(
+        "--budget",
+        type=float,
+        default=0,
+        help="Total seconds allowed for the whole scan; ports left when it runs out are not scanned (default: 0 = no limit)"
+    )
+
+    parser.add_argument(
         "--udp",
         action="store_true",
         help="Scan UDP ports (default is TCP). If not set, you will be prompted interactively for TCP/UDP/Both. UDP scan treats timeout as open|filtered."
@@ -389,14 +489,23 @@ def main():
         help="Disable progress indicator"
     )
 
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Print a JSON array of {port, protocol, state, service, banner} on stdout and nothing else (progress and headers go to stderr)"
+    )
+
     args = parser.parse_args()
+
+    # With --json, stdout carries only the JSON array.
+    set_json_output(args.json)
 
     # -------------------------
     # Get target IP/hostname
     # -------------------------
-    print("       Developed BY : NEVURO ")
+    emit("       Developed BY : NEVURO ")
 
-    host_input = input(
+    host_input = ask(
         "Enter IP address "
         "(press Enter for 127.0.0.1): "
     ).strip()
@@ -434,6 +543,11 @@ def main():
     if args.timeout <= 0:
         parser.error(
             "--timeout must be greater than 0"
+        )
+
+    if args.budget < 0:
+        parser.error(
+            "--budget cannot be negative"
         )
 
     # -------------------------
@@ -477,15 +591,18 @@ def main():
     # Select protocol (interactive)
     # -------------------------
     # CLI --udp is a shortcut to skip the prompt (useful for scripting).
-    # Otherwise prompt after IP: TCP / UDP / Both
+    # --json also skips it, defaulting to TCP, so a piped run needs only the host.
     if args.udp:
         protocols = ["udp"]
+    elif args.json:
+        protocols = ["tcp"]
+        print("--json: scanning TCP (pass --udp for UDP)", file=sys.stderr)
     else:
-        print("\nSelect scan type:")
-        print("  1) TCP")
-        print("  2) UDP")
-        print("  3) Both (TCP + UDP)")
-        choice = input("Enter choice [1-3] (default 1 - TCP): ").strip().lower()
+        emit("\nSelect scan type:")
+        emit("  1) TCP")
+        emit("  2) UDP")
+        emit("  3) Both (TCP + UDP)")
+        choice = ask("Enter choice [1-3] (default 1 - TCP): ").strip().lower()
 
         if choice in ("1", "tcp", ""):
             protocols = ["tcp"]
@@ -494,7 +611,7 @@ def main():
         elif choice in ("3", "both", "tcp+udp", "udp+tcp", "tcp/udp", "udp/tcp"):
             protocols = ["tcp", "udp"]
         else:
-            print("Invalid choice, defaulting to TCP.")
+            emit("Invalid choice, defaulting to TCP.")
             protocols = ["tcp"]
 
     if args.banner and "udp" in protocols and "tcp" not in protocols:
@@ -508,48 +625,59 @@ def main():
 
     proto_label = "+".join(p.upper() for p in protocols)
 
-    print("=" * 55)
-    print(f"{proto_label} PORT SCANNER")
-    print("=" * 55)
+    emit("=" * 55)
+    emit(f"{proto_label} PORT SCANNER")
+    emit("=" * 55)
 
-    print(f"Target : {host}")
-    print(f"IP     : {ip}")
-    print(f"Mode   : {mode} ({proto_label})")
-    print(f"Workers: {args.workers}")
-    print(f"Timeout: {args.timeout}s")
+    emit(f"Target : {host}")
+    emit(f"IP     : {ip}")
+    emit(f"Mode   : {mode} ({proto_label})")
+    emit(f"Workers: {args.workers}")
+    emit(f"Timeout: {args.timeout}s")
+    if args.budget > 0:
+        emit(f"Budget : {args.budget}s for the whole scan")
     if args.banner:
-        print(f"Banner : enabled (TCP only)")
+        emit(f"Banner : enabled (TCP only)")
 
-    print("=" * 55)
+    emit("=" * 55)
 
     # -------------------------
     # Scan (supports Both)
     # -------------------------
 
-    combined_results = []  # list of (port, service, banner, protocol)
-    for protocol in protocols:
-        scan_result = scan_ports(
-            ip,
-            ports,
-            max_workers=args.workers,
-            timeout=args.timeout,
-            show_progress=not args.no_progress,
-            enable_banner=args.banner,
-            protocol=protocol
-        )
-        if isinstance(scan_result, tuple):
-            open_ports, detailed = scan_result
-        else:
-            open_ports, detailed = scan_result, None
+    # One deadline for every protocol in this run.
+    deadline = time.monotonic() + args.budget if args.budget > 0 else None
 
-        # detailed is list of (port, service, banner)
-        if detailed is not None:
-            for port, service, banner in detailed:
-                combined_results.append((port, service, banner, protocol))
-        else:
-            for port in open_ports:
-                service = get_service_name(port)
-                combined_results.append((port, service, None, protocol))
+    combined_results = []  # list of (port, service, banner, protocol)
+    try:
+        for protocol in protocols:
+            scan_result = scan_ports(
+                ip,
+                ports,
+                max_workers=args.workers,
+                timeout=args.timeout,
+                show_progress=not args.no_progress,
+                enable_banner=args.banner,
+                protocol=protocol,
+                deadline=deadline
+            )
+            if isinstance(scan_result, tuple):
+                open_ports, detailed = scan_result
+            else:
+                open_ports, detailed = scan_result, None
+
+            # detailed is list of (port, service, banner)
+            if detailed is not None:
+                for port, service, banner in detailed:
+                    combined_results.append((port, service, banner, protocol))
+            else:
+                for port in open_ports:
+                    service = get_service_name(port)
+                    combined_results.append((port, service, None, protocol))
+    except KeyboardInterrupt:
+        # Nothing was scanned to completion; leave the previous results file alone.
+        print("\nScan cancelled.", file=sys.stderr)
+        return
 
     # Sort by protocol then port for deterministic file/summary
     combined_results.sort(key=lambda x: (x[3], x[0]))
@@ -582,16 +710,33 @@ def main():
                         file.write(f"Port {port}/{proto.upper()}: {service}\n")
 
     # -------------------------
+    # Machine-readable output
+    # -------------------------
+
+    if args.json:
+        payload = [
+            {
+                "port": port,
+                "protocol": proto,
+                "state": "open" if proto == "tcp" else "open|filtered",
+                "service": service,
+                "banner": banner
+            }
+            for port, service, banner, proto in combined_results
+        ]
+        print(json.dumps(payload, indent=2))
+
+    # -------------------------
     # Summary
     # -------------------------
 
-    print("\n" + "=" * 55)
-    print("SCAN COMPLETE")
-    print("=" * 55)
+    emit("\n" + "=" * 55)
+    emit("SCAN COMPLETE")
+    emit("=" * 55)
 
     if combined_results:
 
-        print(
+        emit(
             f"Found {len(combined_results)} "
             "open port(s):\n"
         )
@@ -599,19 +744,19 @@ def main():
         for port, service, banner, proto in combined_results:
             prefix = f"Port {port}/{proto.upper()}" if len(protocols) > 1 else f"Port {port}"
             if banner:
-                print(f"{prefix}: {service} - \"{banner}\"")
+                emit(f"{prefix}: {service} - \"{banner}\"")
             else:
-                print(f"{prefix}: {service}")
+                emit(f"{prefix}: {service}")
 
     else:
 
-        print("No open ports found.")
+        emit("No open ports found.")
 
-    print(
+    emit(
         "\nResults saved to: open_ports.txt"
     )
 
-    print("=" * 55)
+    emit("=" * 55)
 
 
 if __name__ == "__main__":

@@ -12,8 +12,11 @@ Fast concurrent TCP/UDP port scanner in Python with progress indicator, sorted o
 - **Sorted output** - Collects then sorts before printing (`port_scanner.py:291`), no `as_completed` interleaving
 - **Grace timeout** - `future.result(timeout=timeout+2)` (`port_scanner.py:248`) prevents hangs beyond `socket.settimeout`
 - **Banner grabbing** - Opt-in `--banner` for TCP (`port_scanner.py:83`), `recv(1024)` sanitized to first printable line
-- **Thread-safe** - Explicit `threading.Lock` (`port_scanner.py:227`) + `COMMON_PORTS = sorted(SERVICE_NAMES.keys())` to avoid drift
+- **Thread-safe** - Explicit `threading.Lock` + `COMMON_PORTS = sorted(SERVICE_NAMES.keys())` to avoid drift
 - **Service names** - Custom DB (`port_scanner.py:10`) + fallback to `socket.getservbyport()`
+- **Scan budget** - `--budget SECONDS` caps the whole run: no port is started after it passes, and each worker shortens its own socket timeout to what is left
+- **JSON output** - `--json` prints a JSON array of `{port, protocol, state, service, banner}` on stdout, with all human output moved to stderr
+- **Interruptible** - Ctrl-C drops the queued ports and returns within one connect timeout instead of working through the rest of the sweep
 
 ## Requirements
 
@@ -67,14 +70,20 @@ printf "\n3\n" | python port_scanner.py --common --workers 200 --timeout 0.3
 
 # Both protocols
 printf "\n3\n" | python port_scanner.py --common --timeout 0.3
+
+# JSON for diffing between runs (stdout is only the JSON array)
+printf "127.0.0.1\n" | python port_scanner.py --common --json | jq -r '.[].port'
+
+# Stop the whole scan after 30 seconds
+printf "\n1\n" | python port_scanner.py --start 1 --end 65535 --budget 30 --no-progress
 ```
 
 ### Options
 
 ```
 usage: port_scanner.py [-h] [--common] [--start START] [--end END]
-                       [--workers WORKERS] [--timeout TIMEOUT] [--udp]
-                       [--banner] [--no-progress]
+                       [--workers WORKERS] [--timeout TIMEOUT] [--budget BUDGET]
+                       [--udp] [--banner] [--no-progress] [--json]
 
 options:
   --common           Scan common ports only (39 ports)
@@ -82,9 +91,12 @@ options:
   --end END          Ending port (default: 65535)
   --workers WORKERS  Concurrent workers (default: 100)
   --timeout TIMEOUT  Socket timeout in seconds (default: 1)
+  --budget BUDGET    Total seconds for the whole scan; ports with no time left
+                     are reported as closed (default: 0 = no limit)
   --udp              Scan UDP only, skip interactive prompt (timeout = open|filtered)
   --banner           Grab banners from open TCP ports
   --no-progress      Disable progress indicator
+  --json             Print a JSON array on stdout; headers and progress go to stderr
 ```
 
 ## How It Works
@@ -129,6 +141,21 @@ Results saved to: open_ports.txt
 =======================================================
 ```
 
+JSON (`--json`), one object per open port:
+```
+[
+  {
+    "port": 5432,
+    "protocol": "tcp",
+    "state": "open",
+    "service": "PostgreSQL",
+    "banner": null
+  }
+]
+```
+UDP ports are reported with `"state": "open|filtered"`, since a UDP timeout is
+not proof that anything is listening.
+
 File `open_ports.txt`:
 ```
 Port 5432: PostgreSQL
@@ -148,6 +175,11 @@ port-checker/
 ```
 
 ## Notes
+
+- **Budget and Ctrl-C**: `--budget` gives the whole scan one deadline. Ports
+  still queued when it passes are never started, and a worker that starts after
+  the deadline returns immediately as closed. Ctrl-C drops the queued ports and
+  exits within one connect timeout, instead of finishing the rest of the sweep.
 
 - **UDP**: connectionless; `timeout` as `open|filtered` is heuristic and may yield false positives. Closed ports rely on ICMP unreachable (`port_scanner.py:184`).
 - **Banners**: TCP-only, best-effort. Truncated to 120 chars, first line only.

@@ -1,0 +1,5 @@
+__pycache__/
+*.py[cod]
+
+# Written by every run
+open_ports.txt
